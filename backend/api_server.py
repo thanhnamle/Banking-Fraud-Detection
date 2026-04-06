@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,8 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+import requests as http_requests
+from fastapi import FastAPI, Header, HTTPException, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -20,7 +22,7 @@ APP_ROOT = Path(__file__).resolve().parent
 RESULTS_ROOT = APP_ROOT / "results"
 MODELS_ROOT = RESULTS_ROOT / "models"
 METRICS_ROOT = RESULTS_ROOT / "metrics"
-DATASET_PATH = APP_ROOT / "data" / "raw" / "train_transaction.csv"
+DATASET_PATH = APP_ROOT / "data" / "test" / "test_transactions.csv"
 PREDICTIONS_DB_PATH = APP_ROOT / "data" / "predictions.db"
 DATASET_EPOCH = datetime(2017, 12, 1, tzinfo=timezone.utc)
 DATASET_SAMPLE_ROWS = 150_000
@@ -35,6 +37,15 @@ DATASET_COLUMNS = [
     "isFraud",
 ]
 
+PRODUCT_LABEL_MAP = {
+    "W": "Web (Online)",
+    "H": "Handheld (Mobile)",
+    "R": "Retail (Store)",
+    "S": "Surface (In-person)",
+    "C": "Credit (Transaction)",
+    "Unknown": "Unknown Category"
+}
+
 app = FastAPI(title="SentinelAI API", description="Real fraud analytics and model inference API")
 
 app.add_middleware(
@@ -45,14 +56,60 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-model_artifact: dict[str, Any] | None = None
-historical_transactions: pd.DataFrame | None = None
+model_artifacts: dict[str, Any] = {}
+global_historical_frame: pd.DataFrame | None = None
+global_predictions_frame: pd.DataFrame | None = None
+global_combined_frame: pd.DataFrame | None = None
+cached_risk_stats: dict[str, Any] = {}
+
+
+def build_combined_frame() -> None:
+    global global_combined_frame
+    if global_historical_frame is None:
+        return
+
+    if global_predictions_frame is None or global_predictions_frame.empty:
+        global_combined_frame = global_historical_frame.copy()
+    else:
+        global_combined_frame = pd.concat([global_historical_frame, global_predictions_frame], ignore_index=True)
+
+    refresh_risk_stats(global_combined_frame)
+
+
+def refresh_risk_stats(frame: pd.DataFrame) -> None:
+    global cached_risk_stats
+    if frame.empty:
+        cached_risk_stats = {
+            "amount_p95": 0.0,
+            "baseline_fraud_rate": 0.0,
+            "product_fraud_rates": {},
+        }
+        return
+
+    cached_risk_stats = {
+        "amount_p95": float(frame["TransactionAmt"].quantile(0.95)),
+        "baseline_fraud_rate": overall_fraud_rate(frame),
+        "product_fraud_rates": product_fraud_rates(frame),
+    }
+
 
 
 class PredictionInput(BaseModel):
     amount: float = Field(..., gt=0)
     transaction_dt: int = Field(..., ge=0, description="Seconds since the dataset reference start time.")
     product_code: str = Field(..., min_length=1, max_length=8)
+    model_id: str = Field(default="xgboost", description="The ID of the model to use for prediction.")
+
+
+class ChatMessage(BaseModel):
+    role: str  # "user" or "model"
+    content: str
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    history: list[ChatMessage] = Field(default_factory=list)
+    context: dict[str, Any] = Field(default_factory=dict)
 
 
 def ensure_storage() -> None:
@@ -89,24 +146,15 @@ def load_historical_transactions() -> pd.DataFrame:
     return frame
 
 
-def resolve_deployment_artifact() -> Path | None:
-    deployment_target_path = METRICS_ROOT / "deployment_target.json"
-    if deployment_target_path.exists():
-        deployment_target = json.loads(deployment_target_path.read_text(encoding="utf-8"))
-        candidate = MODELS_ROOT / deployment_target["artifact"]
-        if candidate.exists():
-            return candidate
-
-    for candidate_name in (
-        "model4_xgboost.pkl",
-        "model3_random_forest.pkl",
-        "model1_logistic_regression.pkl",
-        "model2_isolation_forest.pkl",
-    ):
-        candidate = MODELS_ROOT / candidate_name
-        if candidate.exists():
-            return candidate
-    return None
+def resolve_deployment_artifact(model_id: str = "xgboost") -> Path | None:
+    model_files = {
+        "xgboost": "model4_xgboost.pkl",
+        "random_forest": "model3_random_forest.pkl",
+        "logistic_regression": "model1_logistic_regression.pkl",
+        "isolation_forest": "model2_isolation_forest.pkl",
+    }
+    candidate = MODELS_ROOT / model_files.get(model_id, "")
+    return candidate if candidate.exists() else None
 
 
 def transaction_timestamp(transaction_dt: int) -> str:
@@ -137,7 +185,7 @@ def persisted_predictions_frame() -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=DATASET_COLUMNS)
 
-    frame = pd.DataFrame(
+    return pd.DataFrame(
         [
             {
                 "TransactionID": f"PRED-{row['id']:04d}",
@@ -151,17 +199,12 @@ def persisted_predictions_frame() -> pd.DataFrame:
         ],
         columns=DATASET_COLUMNS,
     )
-    return frame
 
 
 def combined_transactions_frame() -> pd.DataFrame:
-    if historical_transactions is None:
-        return pd.DataFrame(columns=DATASET_COLUMNS)
-
-    persisted_frame = persisted_predictions_frame()
-    if persisted_frame.empty:
-        return historical_transactions.copy()
-    return pd.concat([historical_transactions, persisted_frame], ignore_index=True)
+    if global_combined_frame is not None:
+        return global_combined_frame
+    return pd.DataFrame(columns=DATASET_COLUMNS)
 
 
 def overall_fraud_rate(frame: pd.DataFrame) -> float:
@@ -181,15 +224,11 @@ def compute_risk_score(
     product_code: str,
     probability: float,
     is_fraud: int,
-    frame: pd.DataFrame,
 ) -> int:
-    if frame.empty:
-        base_score = probability * 100
-        return int(max(1, min(99, round(base_score))))
-
-    amount_p95 = float(frame["TransactionAmt"].quantile(0.95))
-    baseline_fraud_rate = overall_fraud_rate(frame)
-    product_rate = product_fraud_rates(frame).get(product_code, baseline_fraud_rate)
+    # Use cached stats to avoid heavy pandas operations in every record processing call.
+    amount_p95 = cached_risk_stats.get("amount_p95", 0.0)
+    baseline_fraud_rate = cached_risk_stats.get("baseline_fraud_rate", 0.0)
+    product_rate = cached_risk_stats.get("product_fraud_rates", {}).get(product_code, baseline_fraud_rate)
 
     score = probability * 100
     if amount >= amount_p95:
@@ -205,20 +244,25 @@ def compute_risk_score(
     return int(max(1, min(99, round(score))))
 
 
-def feature_importance_from_artifact() -> list[dict[str, float]]:
-    if model_artifact is None:
+def feature_importance_from_artifact(model_id: str = "xgboost") -> list[dict[str, float]]:
+    artifact = model_artifacts.get(model_id)
+    if not artifact or "feature_importance" not in artifact:
         return []
-    raw_importance = model_artifact.get("feature_importance", [])
-    return [{"name": str(item["name"]), "value": float(item["value"])} for item in raw_importance]
+    
+    raw_importance = artifact["feature_importance"]
+    # Return top 10 features for clarity
+    sorted_importance = sorted(raw_importance, key=lambda x: x["value"], reverse=True)[:10]
+    return [{"name": str(item["name"]), "value": float(item["value"])} for item in sorted_importance]
 
 
-def infer_prediction(features: pd.DataFrame) -> tuple[int, float]:
-    if model_artifact is None:
-        raise HTTPException(status_code=503, detail="Model not loaded. Run training first.")
+def infer_prediction(features: pd.DataFrame, model_id: str = "xgboost") -> tuple[int, float]:
+    artifact = model_artifacts.get(model_id)
+    if artifact is None:
+        raise HTTPException(status_code=503, detail=f"Model artifact '{model_id}' not loaded.")
 
-    model = model_artifact["model"]
-    if "preprocessor" in model_artifact:
-        transformed = model_artifact["preprocessor"].transform(features)
+    model = artifact["model"]
+    if "preprocessor" in artifact:
+        transformed = artifact["preprocessor"].transform(features)
         raw_prediction = int(model.predict(transformed)[0])
         prediction = 1 if raw_prediction == -1 else 0
         score = float((-model.score_samples(transformed))[0])
@@ -273,6 +317,24 @@ def persist_prediction(payload: PredictionInput, prediction: int, probability: f
         connection.commit()
         inserted_id = int(cursor.lastrowid)
 
+    # Refresh the global predictions frame and rebuild combined frame to maintain live updates.
+    global global_predictions_frame
+    new_row = pd.DataFrame([{
+        "TransactionID": f"PRED-{inserted_id:04d}",
+        "TransactionDT": int(payload.transaction_dt),
+        "TransactionAmt": float(payload.amount),
+        "ProductCD": str(payload.product_code),
+        "card4": "User Submission",
+        "isFraud": int(prediction),
+    }])
+    if global_predictions_frame is None or global_predictions_frame.empty:
+        global_predictions_frame = new_row
+    else:
+        global_predictions_frame = pd.concat([global_predictions_frame, new_row], ignore_index=True)
+    
+    build_combined_frame()
+
+
     return {
         "id": inserted_id,
         "created_at": created_at,
@@ -290,13 +352,11 @@ def persist_prediction(payload: PredictionInput, prediction: int, probability: f
 
 def historical_transaction_record(row: pd.Series) -> dict[str, Any]:
     probability = 0.97 if int(row["isFraud"]) == 1 else 0.08
-    frame = combined_transactions_frame()
     risk_score = compute_risk_score(
         amount=float(row["TransactionAmt"]),
         product_code=str(row["ProductCD"]),
         probability=probability,
         is_fraud=int(row["isFraud"]),
-        frame=frame,
     )
     return {
         "id": str(row["TransactionID"]),
@@ -334,8 +394,8 @@ def alert_record_from_transaction(record: dict[str, Any]) -> dict[str, Any]:
         "severity": severity,
         "status": "open",
         "description": (
-            f"Transaction using ProductCD {record['productCode']} with amount ${record['amount']:.2f} "
-            f"was scored at risk {record['riskScore']}."
+            f"Transaction using category {PRODUCT_LABEL_MAP.get(record['productCode'], record['productCode'])} "
+            f"with amount ${record['amount']:.2f} was scored at risk {record['riskScore']}."
         ),
         "cardBrand": record["cardBrand"],
         "productCode": record["productCode"],
@@ -347,9 +407,17 @@ def alert_record_from_transaction(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def recent_transaction_records(limit: int = 50) -> list[dict[str, Any]]:
+    # Efficient access using the already built global_combined_frame memory pointers.
+    if global_combined_frame is None:
+        return []
+    
+    # SQLite predictions must be mapped specifically back to their verbose dict format.
+    # But for a fast check, we can derive everything from the combined frame which is ready.
+    # Persisted rows IDs must be retrieved correctly for their detailed records.
     records = [persisted_transaction_record(row) for row in fetch_persisted_predictions(limit=limit)]
-    if historical_transactions is not None and not historical_transactions.empty:
-        top_rows = historical_transactions.sort_values("TransactionDT", ascending=False).head(limit)
+    if global_historical_frame is not None and not global_historical_frame.empty:
+        # Data is pre-sorted at startup, so we just take the head.
+        top_rows = global_historical_frame.head(limit)
         records.extend(historical_transaction_record(row) for _, row in top_rows.iterrows())
 
     records.sort(key=lambda item: item["timestamp"], reverse=True)
@@ -357,7 +425,8 @@ def recent_transaction_records(limit: int = 50) -> list[dict[str, Any]]:
 
 
 def recent_alert_records(limit: int = 20) -> list[dict[str, Any]]:
-    fraud_records = [record for record in recent_transaction_records(limit=limit * 5) if record["isFraud"] == 1]
+    # Search through the last 200 transactions regardless of requested limit to maintain count consistency.
+    fraud_records = [record for record in recent_transaction_records(limit=200) if record["isFraud"] == 1]
     alerts = [alert_record_from_transaction(record) for record in fraud_records]
     alerts.sort(key=lambda item: item["timestamp"], reverse=True)
     return alerts[:limit]
@@ -417,7 +486,7 @@ def product_breakdown_chart(frame: pd.DataFrame) -> list[dict[str, Any]]:
     grouped = frame.groupby("ProductCD")["TransactionAmt"].sum().sort_values(ascending=False).head(6)
     return [
         {
-            "name": str(name),
+            "name": PRODUCT_LABEL_MAP.get(str(name), str(name)),
             "value": round(float(value) / 1_000, 2),
             "fill": PRODUCT_COLORS[index % len(PRODUCT_COLORS)],
         }
@@ -472,6 +541,7 @@ def dashboard_insights(frame: pd.DataFrame) -> list[dict[str, Any]]:
     product_rates = frame.groupby("ProductCD")["isFraud"].mean().sort_values(ascending=False)
     riskiest_product = product_rates.index[0]
     riskiest_rate = float(product_rates.iloc[0] * 100)
+    riskiest_label = PRODUCT_LABEL_MAP.get(str(riskiest_product), str(riskiest_product))
     avg_fraud_amount = float(fraud_only["TransactionAmt"].mean()) if not fraud_only.empty else 0.0
     avg_all_amount = float(frame["TransactionAmt"].mean())
     recent_persisted_fraud = sum(1 for item in fetch_persisted_predictions(limit=10) if int(item["is_fraud"]) == 1)
@@ -479,8 +549,8 @@ def dashboard_insights(frame: pd.DataFrame) -> list[dict[str, Any]]:
     return [
         {
             "id": 1,
-            "title": f"Highest fraud rate sits in ProductCD {riskiest_product}",
-            "description": f"Within the loaded IEEE transaction sample, ProductCD {riskiest_product} has a fraud rate of {riskiest_rate:.2f}%.",
+            "title": f"Highest fraud rate sits in {riskiest_label}",
+            "description": f"Within the loaded IEEE transaction sample, {riskiest_label} has a fraud rate of {riskiest_rate:.2f}%.",
             "severity": "high" if riskiest_rate >= 10 else "medium",
         },
         {
@@ -500,19 +570,23 @@ def dashboard_insights(frame: pd.DataFrame) -> list[dict[str, Any]]:
 
 @app.on_event("startup")
 def startup_event() -> None:
-    global model_artifact, historical_transactions
+    global model_artifacts, global_historical_frame, global_predictions_frame
 
     ensure_storage()
-    historical_transactions = load_historical_transactions()
-    artifact_path = resolve_deployment_artifact()
-    if artifact_path is not None:
-        model_artifact = joblib.load(artifact_path)
-        print(f"Loaded deployment model: {artifact_path.name}")
-    else:
-        print("No trained deployment model found yet.")
+    global_historical_frame = load_historical_transactions().sort_values("TransactionDT", ascending=False)
+    global_predictions_frame = persisted_predictions_frame()
+    build_combined_frame()
 
-    persisted_count = len(fetch_persisted_predictions())
-    print(f"Loaded historical transactions: {len(historical_transactions):,} rows from {DATASET_PATH.name}")
+    for m_id in ["xgboost", "random_forest", "logistic_regression", "isolation_forest"]:
+        a_path = resolve_deployment_artifact(model_id=m_id)
+        if a_path is not None:
+            model_artifacts[m_id] = joblib.load(a_path)
+            print(f"Loaded artifact: {m_id} -> {a_path.name}")
+        else:
+            print(f"Artifact for {m_id} not found.")
+
+    persisted_count = len(global_predictions_frame)
+    print(f"Loaded historical transactions: {len(global_historical_frame):,} rows")
     print(f"Loaded persisted predictions from SQLite: {persisted_count}")
 
 
@@ -538,7 +612,7 @@ def health_check() -> dict[str, Any]:
         "database_path": str(PREDICTIONS_DB_PATH),
         "database_table": "predictions",
         "persisted_predictions": len(fetch_persisted_predictions()),
-        "model": model_artifact.get("display_name", "Unknown Model") if model_artifact else "Unknown Model",
+        "models_loaded": list(model_artifacts.keys()),
     }
 
 
@@ -570,55 +644,43 @@ def predict(payload: PredictionInput) -> dict[str, Any]:
             }
         ]
     )
-    prediction, probability = infer_prediction(features)
-    frame = combined_transactions_frame()
+    # Correctly route prediction to the selected model_id
+    prediction, probability = infer_prediction(features, model_id=payload.model_id)
+    
+    # Calculate risk score using updated memory-cached statistics
     risk_score = compute_risk_score(
         amount=payload.amount,
         product_code=payload.product_code,
         probability=probability,
         is_fraud=prediction,
-        frame=frame,
     )
+    
     transaction = persist_prediction(payload, prediction, probability, risk_score)
+    artifact = model_artifacts.get(payload.model_id)
 
     return {
         "is_fraud": int(prediction),
         "fraud_probability": round(float(probability), 6),
         "risk_score": int(risk_score),
-        "model_name": model_artifact.get("display_name", "Unknown Model") if model_artifact else "Unknown Model",
-        "feature_importance": feature_importance_from_artifact(),
+        "model_name": artifact.get("display_name", payload.model_id) if artifact else payload.model_id,
+        "feature_importance": feature_importance_from_artifact(model_id=payload.model_id),
         "transaction": persisted_transaction_record(transaction),
     }
 
 
-@app.get("/api/dashboard/overview")
-def get_dashboard_overview() -> dict[str, Any]:
-    return dashboard_overview_payload(combined_transactions_frame())
-
-
-@app.get("/api/dashboard/charts/amount-vs-fraud")
-def get_amount_vs_fraud_chart() -> list[dict[str, Any]]:
-    return amount_vs_fraud_chart(combined_transactions_frame())
-
-
-@app.get("/api/dashboard/charts/products")
-def get_product_breakdown_chart() -> list[dict[str, Any]]:
-    return product_breakdown_chart(combined_transactions_frame())
-
-
-@app.get("/api/dashboard/charts/hourly-activity")
-def get_hourly_activity_chart() -> list[dict[str, Any]]:
-    return hourly_activity_chart(combined_transactions_frame())
-
-
-@app.get("/api/dashboard/charts/card-brands")
-def get_card_brand_chart() -> list[dict[str, Any]]:
-    return card_brand_breakdown(combined_transactions_frame())
-
-
-@app.get("/api/dashboard/insights")
-def get_dashboard_insights() -> list[dict[str, Any]]:
-    return dashboard_insights(combined_transactions_frame())
+@app.get("/api/dashboard/bundle")
+def get_dashboard_bundle() -> dict[str, Any]:
+    frame = combined_transactions_frame()
+    return {
+        "overview": dashboard_overview_payload(frame),
+        "charts": {
+            "amountVsFraud": amount_vs_fraud_chart(frame),
+            "products": product_breakdown_chart(frame),
+            "hourlyActivity": hourly_activity_chart(frame),
+            "cardBrands": card_brand_breakdown(frame),
+        },
+        "insights": dashboard_insights(frame),
+    }
 
 
 @app.get("/api/transactions")
@@ -646,7 +708,7 @@ def get_alert_details(alert_id: str) -> dict[str, Any]:
         "supportingFactors": [
             {
                 "title": "Product fraud rate",
-                "description": f"ProductCD {alert['productCode']} currently shows a fraud rate of {product_rate:.2f}% in the loaded dataset.",
+                "description": f"Category {PRODUCT_LABEL_MAP.get(alert['productCode'], alert['productCode'])} currently shows a fraud rate of {product_rate:.2f}% in the loaded dataset.",
                 "severity": "high" if product_rate >= 10 else "medium",
             },
             {
@@ -669,6 +731,225 @@ def get_model_comparison() -> list[dict[str, Any]]:
     if not comparison_path.exists():
         return []
     return json.loads(comparison_path.read_text(encoding="utf-8"))
+
+
+_system_prompt_cache: dict[str, Any] = {"prompt": "", "ts": 0.0}
+_PROMPT_CACHE_SECONDS = 300  # 5 minutes
+
+
+def _build_system_prompt() -> str:
+    """Build a compact system prompt with live SentinelAI data. Cached for 5 min to conserve quota."""
+    import time
+    now = time.time()
+    if _system_prompt_cache["prompt"] and now - _system_prompt_cache["ts"] < _PROMPT_CACHE_SECONDS:
+        return _system_prompt_cache["prompt"]
+
+    frame = combined_transactions_frame()
+    ov = dashboard_overview_payload(frame)
+    preds = fetch_persisted_predictions(limit=3)
+    p_rates = product_fraud_rates(frame)
+    p95 = cached_risk_stats.get("amount_p95", 0.0)
+    models_loaded = ", ".join(model_artifacts.keys()) or "none"
+
+    # Top 3 riskiest products
+    top_products = sorted(p_rates.items(), key=lambda x: -x[1])[:3]
+    prod_str = " | ".join(
+        f"{PRODUCT_LABEL_MAP.get(k, k)}:{v*100:.1f}%" for k, v in top_products
+    ) or "N/A"
+
+    # Recent predictions — compact
+    pred_str = " | ".join(
+        f"PRED-{p['id']:04d} ${p['amount']:.0f} {'FRAUD' if p['is_fraud'] else 'OK'} RS={p['risk_score']}"
+        for p in preds
+    ) or "none"
+
+    prompt = (
+        "You are SentinelAI Assistant, a fraud analytics AI. "
+        "Answer in the user's language (Vietnamese or English). Be concise.\n"
+        f"DATA: Volume=${ov['totalVolume']['current']}M | Loss=${ov['fraudLoss']['current']}K | "
+        f"Cases={ov['fraudDetected']['current']} | Rate={ov['fraudRate']['current']}% | "
+        f"AvgTxn=${ov['avgTransaction']['current']} | P95=${p95:.0f}\n"
+        f"MODELS: {models_loaded}\n"
+        f"TOP PRODUCT FRAUD RATES: {prod_str}\n"
+        f"RECENT PREDICTIONS: {pred_str}\n"
+        "RISK SCORE=(prob*100)+8 if amt>=P95,+7 if product_rate>1.5x baseline. "
+        "Fraud>=70,NonFraud<=49,range 1-99."
+    )
+    _system_prompt_cache["prompt"] = prompt
+    _system_prompt_cache["ts"] = now
+    return prompt
+
+
+
+# Models ordered from lightest (most likely free) to heaviest.
+# These are the actual models available on modern Google AI Studio keys.
+_GEMINI_MODEL_CANDIDATES = [
+    "gemini-2.0-flash-lite",   # Lightest 2.0 model — best for free tier
+    "gemini-2.5-flash-lite",   # Lightest 2.5 model
+    "gemini-2.0-flash",        # Standard 2.0
+    "gemini-2.5-flash",        # Standard 2.5 (most capable free model)
+]
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+
+
+def _is_api_key_error(http_status: int, message: str) -> bool:
+    """Return True only when the error is definitively about an invalid/missing API key."""
+    if http_status == 403:
+        return True
+    upper = message.upper()
+    return (
+        "API_KEY_INVALID" in upper
+        or "API KEY NOT VALID" in upper
+        or ("API_KEY" in upper and "INVALID" in upper)
+        or "PERMISSION_DENIED" in upper
+    )
+
+
+def _extract_retry_after_seconds(response: http_requests.Response) -> int | None:
+    """Best-effort parser for Gemini rate-limit cooldown hints."""
+    retry_after = response.headers.get("Retry-After", "").strip()
+    if retry_after.isdigit():
+        return int(retry_after)
+
+    try:
+        message = response.json().get("error", {}).get("message", "")
+    except Exception:
+        message = response.text
+
+    match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", message, re.IGNORECASE)
+    if match:
+        return max(1, round(float(match.group(1))))
+
+    return None
+
+
+def _gemini_rest_call(api_key: str, model: str, system_prompt: str, history: list[dict], message: str) -> str:
+    """Call Gemini generateContent REST API directly — no SDK dependency."""
+    # All versioned models (1.5+, 2.0+, 2.5+, 3.x) support system_instruction.
+    # Only the unversioned base 'gemini-pro' does not.
+    supports_system_instruction = any(
+        v in model for v in ("1.5", "2.0", "2.5", "3.0", "3.1", "flash", "lite")
+    )
+
+    for api_version in ("v1beta", "v1"):
+        url = f"{GEMINI_BASE_URL}/{api_version}/models/{model}:generateContent?key={api_key}"
+
+        if supports_system_instruction:
+            contents = list(history) + [{"role": "user", "parts": [{"text": message}]}]
+            payload: dict[str, Any] = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4},
+            }
+        else:
+            # Inject system context into the first user message for older models
+            injected_msg = f"[System context — answer using this data]\n{system_prompt}\n\n[User question]\n{message}"
+            contents = list(history) + [{"role": "user", "parts": [{"text": injected_msg}]}]
+            payload = {
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4},
+            }
+
+        resp = http_requests.post(url, json=payload, timeout=30)
+
+        if resp.status_code == 404:
+            continue  # Try next api_version, then next model
+
+        if resp.status_code == 429:
+            retry_after_seconds = _extract_retry_after_seconds(resp)
+            detail = "Rate limit reached. Please wait a moment (free tier)."
+            if retry_after_seconds is not None:
+                detail = f"Rate limit reached. Retry after about {retry_after_seconds}s (free tier)."
+            raise HTTPException(
+                status_code=429,
+                detail=detail,
+            )
+
+        if resp.status_code in (400, 403):
+            try:
+                err_body = resp.json()
+                msg = err_body.get("error", {}).get("message", resp.text)
+            except Exception:
+                msg = resp.text
+
+            if _is_api_key_error(resp.status_code, msg):
+                raise HTTPException(status_code=401, detail=f"Invalid Gemini API key: {msg}")
+
+            # Payload / field incompatibility (e.g., unknown system_instruction) — try next
+            continue
+
+        if not resp.ok:
+            continue  # Other server errors — try next version
+
+        data = resp.json()
+        try:
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        except (KeyError, IndexError):
+            continue  # Malformed response — try next
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Model '{model}' not available via v1beta or v1 for this API key.",
+    )
+
+
+@app.get("/api/chat/models")
+def list_available_models(x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
+    """Debug endpoint: lists Gemini models available for the given API key."""
+    api_key = x_gemini_key or os.getenv("GEMINI_API_KEY", "")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="No API key provided.")
+
+    results = {}
+    for version in ("v1beta", "v1"):
+        url = f"{GEMINI_BASE_URL}/{version}/models?key={api_key}"
+        resp = http_requests.get(url, timeout=10)
+        if resp.ok:
+            models = [m["name"] for m in resp.json().get("models", [])]
+            results[version] = models
+        else:
+            results[version] = f"error {resp.status_code}: {resp.text[:200]}"
+    return results
+
+
+@app.post("/api/chat")
+def chat(request: ChatRequest, x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
+    api_key = x_gemini_key or os.getenv("GEMINI_API_KEY", "")
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="No Gemini API key provided. Enter your key in the chat widget."
+        )
+
+    system_prompt = _build_system_prompt()
+    history = [
+        {"role": msg.role, "parts": [{"text": msg.content}]}
+        for msg in request.history
+        if msg.role in ("user", "model")
+    ]
+
+    last_error: str = ""
+    for model in _GEMINI_MODEL_CANDIDATES:
+        try:
+            reply = _gemini_rest_call(api_key, model, system_prompt, history, request.message)
+            return {"reply": reply, "model_used": model}
+        except HTTPException as exc:
+            if exc.status_code in (429, 401, 400):
+                raise  # Don't retry on auth/rate-limit errors
+            last_error = exc.detail
+            continue  # Try next model on 404 / 500
+        except Exception as exc:
+            last_error = str(exc)
+            continue
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            f"No Gemini model responded successfully. Last error: {last_error}. "
+            "Try calling GET /api/chat/models (with X-Gemini-Key header) to see available models."
+        )
+    )
 
 
 if __name__ == "__main__":

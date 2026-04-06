@@ -6,9 +6,17 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { fetchJson } from "@/lib/api";
-import { ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCcw, Search } from "lucide-react";
 
 const PAGE_SIZE = 10;
+
+const PRODUCT_LABEL_MAP: Record<string, string> = {
+  W: "Web (Online)",
+  H: "Handheld (Mobile)",
+  R: "Retail (Store)",
+  S: "Surface (In-person)",
+  C: "Credit (Transaction)",
+};
 
 interface TransactionRecord {
   id: string;
@@ -39,27 +47,29 @@ export default function Transactions() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [riskRange, setRiskRange] = useState([0]);
   const [page, setPage] = useState(1);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadTransactions = async (isManual = false) => {
+    if (isManual) setRefreshing(true);
+    try {
+      const data = await fetchJson<TransactionRecord[]>("/api/transactions?limit=150");
+      setTransactions(data);
+      setError(null);
+    } catch {
+      setTransactions([]);
+      setError("Could not load transactions from the backend API.");
+    } finally {
+      if (isManual) setRefreshing(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
-
-    const loadTransactions = async () => {
-      try {
-        const data = await fetchJson<TransactionRecord[]>("/api/transactions?limit=120");
-        if (active) {
-          setTransactions(data);
-          setError(null);
-        }
-      } catch {
-        if (active) {
-          setTransactions([]);
-          setError("Could not load transactions from the backend API.");
-        }
-      }
-    };
+    const interval = window.setInterval(() => {
+      if (active) loadTransactions();
+    }, 10000);
 
     loadTransactions();
-    const interval = window.setInterval(loadTransactions, 5000);
     return () => {
       active = false;
       window.clearInterval(interval);
@@ -92,16 +102,28 @@ export default function Transactions() {
   return (
     <DashboardLayout>
       <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold text-foreground">Transactions</h1>
-          <p className="text-muted-foreground text-sm">{filtered.length} transactions loaded from the backend dataset and live prediction feed.</p>
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-2xl font-bold text-foreground">Transactions</h1>
+            <p className="text-muted-foreground text-sm">{filtered.length} transactions loaded from the backend dataset and live prediction feed.</p>
+          </div>
+          <Button 
+            variant="outline" 
+            size="sm" 
+            onClick={() => loadTransactions(true)} 
+            disabled={refreshing}
+            className="flex items-center gap-2 border-primary/20 bg-primary/5 hover:bg-primary/10"
+          >
+            <RefreshCcw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+            {refreshing ? "Refreshing..." : "Refresh Data"}
+          </Button>
         </div>
 
         <div className="glass-card p-4 flex flex-wrap items-end gap-4">
           <div className="relative flex-1 min-w-[200px]">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Search ID, card brand or ProductCD..."
+              placeholder="Search ID, card brand or Category..."
               className="pl-9 bg-secondary border-border"
               value={search}
               onChange={(event) => {
@@ -112,14 +134,14 @@ export default function Transactions() {
           </div>
 
           <Select value={productFilter} onValueChange={(value) => { setProductFilter(value); setPage(1); }}>
-            <SelectTrigger className="w-44 bg-secondary border-border">
-              <SelectValue placeholder="ProductCD" />
+            <SelectTrigger className="w-56 bg-secondary border-border">
+              <SelectValue placeholder="Category" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All ProductCD</SelectItem>
+              <SelectItem value="all">All Categories</SelectItem>
               {productCodes.map((code) => (
                 <SelectItem key={code} value={code}>
-                  {code}
+                  {PRODUCT_LABEL_MAP[code] || code}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -148,7 +170,7 @@ export default function Transactions() {
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-border">
-                {["ID", "Timestamp", "Card Brand", "ProductCD", "Amount", "Risk", "Status", "Source"].map((header) => (
+                {["ID", "Timestamp", "Card Brand", "Category", "Amount", "Risk", "Status", "Source"].map((header) => (
                   <th key={header} className="text-left py-3 px-4 text-muted-foreground font-medium text-xs uppercase tracking-wider">
                     {header}
                   </th>
@@ -161,7 +183,7 @@ export default function Transactions() {
                   <td className="py-3 px-4 font-mono text-xs text-primary">{transaction.id}</td>
                   <td className="py-3 px-4 text-xs text-muted-foreground">{new Date(transaction.timestamp).toLocaleString()}</td>
                   <td className="py-3 px-4 text-foreground font-medium">{transaction.cardBrand}</td>
-                  <td className="py-3 px-4 text-muted-foreground">{transaction.productCode}</td>
+                  <td className="py-3 px-4 text-muted-foreground">{PRODUCT_LABEL_MAP[transaction.productCode] || transaction.productCode}</td>
                   <td className="py-3 px-4 font-mono text-foreground">${transaction.amount.toLocaleString()}</td>
                   <td className="py-3 px-4">
                     <span className={`font-mono font-semibold ${transaction.riskScore >= 80 ? "text-risk-critical" : transaction.riskScore >= 50 ? "text-risk-high" : "text-risk-low"}`}>

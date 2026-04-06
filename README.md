@@ -2,22 +2,48 @@
 
 SentinelAI is a full-stack fraud detection project built with React, FastAPI, scikit-learn, XGBoost, and SQLite. The application lets users submit transaction features, run real model inference, persist the prediction to a local database, and review the results through charts, alerts, and transaction history.
 
-## Team
+## Team Members
 
-| Name | Student ID | Responsibility |
-| --- | --- | --- |
-| Huynh Ba Thanh | 105029615 | Data processing, dataset preparation, frontend support |
-| Le Thanh Nam | 104999380 | ML implementation, model evaluation, backend, AI integration |
-| Nguyen Hai Dang | 105680423 | Model evaluation metrics, frontend support |
-| Ho Cao Cuong | 105687343 | Isolation Forest, XGBoost, backend support |
+| Name                  | Student ID | Task & Responsibility                                                                          |
+| :-------------------- | :--------- | :--------------------------------------------------------------------------------------------- |
+| Huynh Ba Thanh        | 105029615  | Data Processing & Dataset Preparation for IEEE, PaySim, and ULB, Frontend Support              |
+| Le Thanh Nam (Leader) | 104999380  | ML Implementation (Logistics Regression/GRU), Model Evaluation, Backend, AI Integration        |
+| Nguyen Hai Dang       | 105680423  | Model Evaluation Metrics, Frontend Support                                                     |
+| Ho Cao Cuong          | 105687343  | ML Implementation (Isolation Forest/XG Boost), Backend Support                                 |
 
 ## Tech Stack
 
 - Frontend: React, Vite, TypeScript, Tailwind CSS, Chart.js
 - Backend: FastAPI, Pydantic
 - ML: scikit-learn, XGBoost, joblib
-- Data: IEEE-CIS `train_transaction.csv`
+- Data: IEEE-CIS, PaySim, ULB (see Dataset section below)
 - Persistence: SQLite
+
+## Dataset
+
+This project uses multiple fraud detection datasets:
+
+- IEEE-CIS Fraud Detection (`train_transaction.csv`)
+- PaySim Mobile Money Transactions
+- ULB Credit Card Fraud Dataset
+
+Due to large file sizes, all datasets are hosted on Google Drive.
+
+- Download All Datasets: [Google Drive Link](https://drive.google.com/file/d/15am_9a7qWk6tBoXA92ZEmKxgJmcmhBvn/view?usp=drive_link)
+
+### Setup
+
+1. Download the dataset folder from the link above
+2. Extract the files (if zipped)
+3. Place all datasets into:
+
+backend/data/raw/
+
+### Notes
+
+- Ensure all dataset files are placed correctly inside `backend/data/raw/`
+- Do not rename files, as training scripts depend on exact filenames
+- The project processes and combines these datasets during training
 
 ## Project Structure
 
